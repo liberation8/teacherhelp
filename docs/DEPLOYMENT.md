@@ -78,6 +78,7 @@ D:\TeacherAgent\
 ├─ workspaces.json                      # 工作区注册表（version 1）
 ├─ conversations\<workspace_id>\<conversation_id>.json
 ├─ workbuddy_accounts.json              # WorkBuddy 账号副本（DPAPI 密文；从 vault 导入、导入账号 JSON、带口令导入配置或扫码登录后生成）
+├─ workbuddy_logout.json                # 已退出账号记录（region / account_id / 退出时间，无 token；用户点「退出账号」后生成，自动导入据此跳过该账号）
 ├─ workbuddy_device.json                # 随机设备 salt 与 conversation_id（首次 WorkBuddy HTTP 请求时生成）
 ├─ cache\workbuddy_catalog_<region>.json  # 模型目录缓存（成功拉取模型目录后生成）
 └─ models\vosk-model-small-cn-0.22\     # 离线语音模型（脚本下载）

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import re
 import time
@@ -27,6 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from app import __version__
+from app.core import workbuddy as wb
 from app.core.config import ConfigManager
 from app.core.paths import StoragePaths, load_pointer
 
@@ -207,16 +209,19 @@ class FakeFileDialog:
 class FakeMessageBox:
     StandardButton = QMessageBox.StandardButton
     question_result = QMessageBox.StandardButton.Yes
+    question_args = None
     calls = []
 
     @classmethod
     def reset(cls):
         cls.calls = []
         cls.question_result = QMessageBox.StandardButton.Yes
+        cls.question_args = None
 
     @classmethod
     def question(cls, parent, title, text, buttons=None, default=None):
         cls.calls.append(("question", title, text))
+        cls.question_args = (buttons, default)
         return cls.question_result
 
     @classmethod
@@ -754,6 +759,104 @@ def test_settings_validation_font_scale_and_key_lifecycle(qtbot, manager, paths,
         assert SEARCH_SECRET not in raw
         assert NEW_LLM_SECRET not in raw
         assert FakeMessageBox.calls == []
+
+
+def test_settings_workbuddy_logout_button_confirm_cancel_and_no_revival(
+    qtbot, manager, paths, tmp_path, monkeypatch
+):
+    _configure(manager, "http://127.0.0.1:9/v1", provider="none", search_key="")
+    vault = tmp_path / "logout-vault"
+    (vault / "cn").mkdir(parents=True)
+    account_id = "acct-ui-logout-1"
+    access = "acct-ui-logout-secret-access"
+    refresh = "acct-ui-logout-secret-refresh"
+    vault_doc = {
+        "version": 1,
+        "accountId": account_id,
+        "account": {"uid": "uid-ui-logout", "nickname": "退出测试用户", "displayName": "UI 用户"},
+        "auth": {"accessToken": access, "refreshToken": refresh},
+    }
+    (vault / "cn" / f"{account_id}.json").write_text(
+        json.dumps(vault_doc, ensure_ascii=False), encoding="utf-8"
+    )
+    cfg = manager.config
+    cfg.workbuddy.vault_dir = str(vault)
+    cfg.workbuddy.region = "cn"
+    cfg.workbuddy.account_id = account_id
+    manager.save(cfg)
+    wb.import_vault_accounts(paths.root, vault)
+
+    FakeMessageBox.reset()
+    monkeypatch.setattr(settings_view_module, "QMessageBox", FakeMessageBox)
+
+    with _open_window(qtbot, manager, paths) as win:
+        settings = win.settings_view
+        win.show_settings()
+        qtbot.waitUntil(
+            lambda: settings.wbAccountCombo.findData(account_id) >= 0, timeout=3000
+        )
+        button = settings.findChild(QPushButton, "wbLogoutAccountButton")
+        assert button is settings.wbLogoutAccountButton
+        assert button.text() == "退出账号"
+        assert button.cursor().shape() == Qt.CursorShape.PointingHandCursor
+        assert settings.wbAccountCombo.currentData() == account_id
+        assert button.isEnabled()
+
+        # 未选中具体账号（自动选择）时禁用，直接触发也只提示不删除。
+        settings.wbAccountCombo.setCurrentIndex(0)
+        qtbot.wait(5)
+        assert settings.wbAccountCombo.currentData() in ("", None)
+        assert not button.isEnabled()
+        settings._on_wb_logout_account()
+        assert settings.wbImportStatusLabel.text() == "请先在下拉里选择一个账号"
+        assert wb.is_account_logged_out(paths.root, "cn", account_id) is False
+
+        idx = settings.wbAccountCombo.findData(account_id)
+        assert idx > 0
+        settings.wbAccountCombo.setCurrentIndex(idx)
+        assert button.isEnabled()
+
+        # 取消确认：不删除账号、不改配置。
+        FakeMessageBox.question_result = QMessageBox.StandardButton.Cancel
+        qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
+        question_calls = [call for call in FakeMessageBox.calls if call[0] == "question"]
+        assert question_calls
+        assert question_calls[-1][1] == "退出账号"
+        assert "不再自动从 vault 导入" in question_calls[-1][2]
+        assert "重新恢复" in question_calls[-1][2]
+        assert FakeMessageBox.question_args is not None
+        assert FakeMessageBox.question_args[1] == QMessageBox.StandardButton.Cancel
+        assert wb.is_account_logged_out(paths.root, "cn", account_id) is False
+        assert settings.wbAccountCombo.findData(account_id) >= 0
+        assert [
+            info.account_id
+            for info in wb.list_accounts(paths.root, str(vault), auto_import=False)
+        ] == [account_id]
+        assert manager.config.workbuddy.account_id == account_id
+
+        # 确认退出：账号从下拉消失、配置清空、下拉回自动选择。
+        FakeMessageBox.reset()
+        FakeMessageBox.question_result = QMessageBox.StandardButton.Yes
+        qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
+        assert settings.wbImportStatusLabel.text() == f"已退出账号 {account_id}"
+        assert settings.wbAccountCombo.currentIndex() == 0
+        assert settings.wbAccountCombo.findData(account_id) < 0
+        assert not button.isEnabled()
+        assert manager.config.workbuddy.account_id == ""
+        persisted = json.loads(manager.config_path.read_text(encoding="utf-8"))
+        assert persisted["workbuddy"]["account_id"] == ""
+        assert wb.is_account_logged_out(paths.root, "cn", account_id) is True
+        assert wb.WorkBuddyAccountStore(paths.root).load() == []
+
+        # auto_import=True 的刷新不会把账号从 vault 复活。
+        assert wb.list_accounts(paths.root, str(vault), auto_import=True) == []
+        settings._on_wb_refresh_accounts()
+        assert settings.wbAccountCombo.findData(account_id) < 0
+        assert settings.wbAccountCombo.currentIndex() == 0
+        logout_raw = (paths.root / "workbuddy_logout.json").read_text(encoding="utf-8")
+        assert account_id in logout_raw
+        assert access not in logout_raw
+        assert refresh not in logout_raw
 
 
 # ---------------------------------------------------------------------------

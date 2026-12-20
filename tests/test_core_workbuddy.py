@@ -328,6 +328,296 @@ def test_import_account_file_formats_and_validation_errors(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
+# 退出账号：持久化退出记录 / 阻止 auto_import 复活 / 显式重导入恢复
+# ---------------------------------------------------------------------------
+
+
+def test_logout_account_blocks_auto_import_and_request_resurrection(
+    tmp_path: Path, wb_server
+):
+    root = tmp_path / "TeacherAgent"
+    vault = tmp_path / "vault"
+    account_id = "acct-logout-cn-1"
+    access = "logout-access-secret-1"
+    refresh = "logout-refresh-secret-1"
+    write_vault_account(vault, account_id, access=access, refresh=refresh)
+    cfg = make_cfg(
+        root,
+        vault_dir=str(vault),
+        region="cn",
+        account_id=account_id,
+    )
+
+    infos = wb.list_accounts(root, vault, auto_import=True)
+    assert [info.account_id for info in infos] == [account_id]
+    assert wb.is_account_logged_out(root, "cn", account_id) is False
+
+    assert wb.logout_account(root, "cn", account_id) is True
+    assert wb.is_account_logged_out(root, "cn", account_id) is True
+    assert wb.WorkBuddyAccountStore(root).load() == []
+
+    logout_path = root / "workbuddy_logout.json"
+    assert logout_path.is_file()
+    raw_logout = logout_path.read_text(encoding="utf-8")
+    assert access not in raw_logout
+    assert refresh not in raw_logout
+    logout_doc = json.loads(raw_logout)
+    assert logout_doc["version"] == 1
+    entries = logout_doc["accounts"]
+    assert len(entries) == 1
+    assert entries[0]["region"] == "cn"
+    assert entries[0]["account_id"] == account_id
+    assert entries[0]["logged_out_at"]
+
+    # 关键回归点：auto_import=True 不会从 vault 把账号重新导入回来。
+    assert wb.list_accounts(root, vault, auto_import=True) == []
+    assert wb.WorkBuddyAccountStore(root).list_accounts(vault, auto_import=True) == []
+    assert wb.WorkBuddyAccountStore(root).load() == []
+    assert (vault / "cn" / f"{account_id}.json").is_file()
+
+    # 请求路径同样不会把账号复活。
+    assert wb._records_for_request(root, cfg, "cn", account_id) == []
+    assert wb._records_for_request(root, cfg, "cn", "") == []
+    assert wb.WorkBuddyAccountStore(root).load() == []
+    with pytest.raises(LLMError) as exc_info:
+        wb.fetch_credits(root, cfg, make_llm())
+    assert exc_info.value.code == "workbuddy_account_not_found"
+    assert wb.is_account_logged_out(root, "cn", account_id) is True
+
+    # 用户显式调用 import_vault_accounts 才解除退出记录并重新导入。
+    assert wb.import_vault_accounts(root, vault) == 1
+    assert wb.is_account_logged_out(root, "cn", account_id) is False
+    assert [
+        info.account_id
+        for info in wb.list_accounts(root, vault, auto_import=True)
+    ] == [account_id]
+
+
+def test_logout_account_multi_account_only_affects_target(tmp_path: Path):
+    root = tmp_path / "TeacherAgent"
+    vault = tmp_path / "vault"
+    write_vault_account(
+        vault, "acct-logout-a", access="access-a-secret", refresh="refresh-a-secret"
+    )
+    write_vault_account(
+        vault, "acct-logout-b", access="access-b-secret", refresh="refresh-b-secret"
+    )
+    infos = wb.list_accounts(root, vault, auto_import=True)
+    assert {info.account_id for info in infos} == {"acct-logout-a", "acct-logout-b"}
+
+    assert wb.logout_account(root, "cn", "acct-logout-a") is True
+    assert wb.is_account_logged_out(root, "cn", "acct-logout-a") is True
+    assert wb.is_account_logged_out(root, "cn", "acct-logout-b") is False
+
+    remaining = wb.list_accounts(root, vault, auto_import=True)
+    assert [info.account_id for info in remaining] == ["acct-logout-b"]
+    cfg = make_cfg(root, vault_dir=str(vault), region="cn", account_id="")
+    records = wb._records_for_request(root, cfg, "cn", "")
+    assert [record.account_id for record in records] == ["acct-logout-b"]
+    assert (vault / "cn" / "acct-logout-a.json").is_file()
+
+    # 显式重新导入 A 只解除 A 的记录，不影响其他账号。
+    wb.import_vault_accounts(root, vault)
+    assert wb.is_account_logged_out(root, "cn", "acct-logout-a") is False
+    assert wb.is_account_logged_out(root, "cn", "acct-logout-b") is False
+    assert {
+        info.account_id
+        for info in wb.list_accounts(root, vault, auto_import=False)
+    } == {"acct-logout-a", "acct-logout-b"}
+
+
+def test_logout_record_missing_or_corrupt_does_not_break_other_accounts(
+    tmp_path: Path, caplog
+):
+    root = tmp_path / "TeacherAgent"
+    seed_accounts(
+        root,
+        make_entry("acct-logout-ok-1", access="ok-access-1", refresh="ok-refresh-1"),
+        make_entry("acct-logout-ok-2", access="ok-access-2", refresh="ok-refresh-2"),
+    )
+    logout_path = root / "workbuddy_logout.json"
+
+    assert wb.is_account_logged_out(root, "cn", "acct-logout-ok-1") is False
+    assert {
+        info.account_id
+        for info in wb.list_accounts(root, "", auto_import=False)
+    } == {"acct-logout-ok-1", "acct-logout-ok-2"}
+
+    logout_path.write_text("{broken json", encoding="utf-8")
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="teacherhelper.workbuddy"):
+        infos = wb.list_accounts(root, "", auto_import=False)
+    assert {info.account_id for info in infos} == {
+        "acct-logout-ok-1",
+        "acct-logout-ok-2",
+    }
+    assert "退出账号记录" in caplog.text
+    assert wb.is_account_logged_out(root, "cn", "acct-logout-ok-1") is False
+
+    logout_path.write_text(
+        json.dumps({"version": 1, "accounts": "not-a-list"}), encoding="utf-8"
+    )
+    assert {
+        info.account_id
+        for info in wb.list_accounts(root, "", auto_import=False)
+    } == {"acct-logout-ok-1", "acct-logout-ok-2"}
+
+    logout_path.unlink()
+    assert {
+        info.account_id
+        for info in wb.list_accounts(root, "", auto_import=False)
+    } == {"acct-logout-ok-1", "acct-logout-ok-2"}
+
+
+def test_logout_account_write_failure_is_not_silent(tmp_path: Path, monkeypatch):
+    root = tmp_path / "TeacherAgent"
+    seed_accounts(
+        root,
+        make_entry("acct-logout-io", access="io-access", refresh="io-refresh"),
+    )
+
+    def fail_write(path, data):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(wb, "_atomic_write_json", fail_write)
+    with pytest.raises(ConfigError) as exc_info:
+        wb.logout_account(root, "cn", "acct-logout-io")
+    assert exc_info.value.code == "workbuddy_logout_io"
+    # 退出记录写入失败时不应先删除本地账号副本。
+    records = wb.WorkBuddyAccountStore(root).load()
+    assert [record.account_id for record in records] == ["acct-logout-io"]
+    assert wb.is_account_logged_out(root, "cn", "acct-logout-io") is False
+
+
+def test_logout_account_clears_configured_account_id(tmp_path: Path):
+    root = tmp_path / "TeacherAgent"
+    vault = tmp_path / "vault"
+    write_vault_account(
+        vault, "acct-logout-cfg", access="cfg-access", refresh="cfg-refresh"
+    )
+    wb.list_accounts(root, vault, auto_import=True)
+    cfg = make_cfg(
+        root,
+        vault_dir=str(vault),
+        region="cn",
+        account_id="acct-logout-cfg",
+    )
+    assert wb.logout_account(root, "cn", "acct-logout-cfg", wb_config=cfg) is True
+    assert cfg.account_id == ""
+
+    # 未显式传配置对象时，回退清理数据目录 config.json 中的 account_id。
+    root2 = tmp_path / "TeacherAgent-raw-config"
+    vault2 = tmp_path / "vault-raw-config"
+    write_vault_account(
+        vault2, "acct-logout-raw", access="raw-access", refresh="raw-refresh"
+    )
+    wb.list_accounts(root2, vault2, auto_import=True)
+    config_path = root2 / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "workbuddy": {
+                    "provider": "workbuddy",
+                    "region": "cn",
+                    "vault_dir": str(vault2),
+                    "account_id": "acct-logout-raw",
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    assert wb.logout_account(root2, "cn", "acct-logout-raw") is True
+    persisted = json.loads(config_path.read_text(encoding="utf-8"))
+    assert persisted["workbuddy"]["account_id"] == ""
+    assert persisted["workbuddy"]["vault_dir"] == str(vault2)
+
+    # UI 传入 ConfigManager 时同时清理内存配置并持久化。
+    paths = StoragePaths.from_root(tmp_path / "TeacherAgent-manager")
+    manager = ConfigManager(paths)
+    manager.load()
+    vault3 = tmp_path / "vault-manager"
+    write_vault_account(
+        vault3, "acct-logout-mgr", access="mgr-access", refresh="mgr-refresh"
+    )
+    wb.list_accounts(paths.root, vault3, auto_import=True)
+    manager.config.workbuddy.provider = "workbuddy"
+    manager.config.workbuddy.region = "cn"
+    manager.config.workbuddy.vault_dir = str(vault3)
+    manager.config.workbuddy.account_id = "acct-logout-mgr"
+    manager.save()
+    assert (
+        wb.logout_account(
+            paths.root,
+            "cn",
+            "acct-logout-mgr",
+            config_manager=manager,
+        )
+        is True
+    )
+    assert manager.config.workbuddy.account_id == ""
+    raw = json.loads(paths.config_file.read_text(encoding="utf-8"))
+    assert raw["workbuddy"]["account_id"] == ""
+
+
+def test_import_account_file_and_oauth_save_clear_logout_record(tmp_path: Path):
+    root = tmp_path / "TeacherAgent"
+    account_id = "acct-logout-explicit"
+    seed_accounts(
+        root,
+        make_entry(account_id, access="explicit-access", refresh="explicit-refresh"),
+    )
+    assert wb.logout_account(root, "cn", account_id) is True
+    assert wb.is_account_logged_out(root, "cn", account_id) is True
+
+    account_file = tmp_path / "account.json"
+    account_file.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "accountId": account_id,
+                "account": {"nickname": "显式导入用户"},
+                "auth": {
+                    "accessToken": "explicit-access-2",
+                    "refreshToken": "explicit-refresh-2",
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    infos = wb.import_account_file(root, account_file)
+    assert [info.account_id for info in infos] == [account_id]
+    assert wb.is_account_logged_out(root, "cn", account_id) is False
+    assert [
+        info.account_id
+        for info in wb.list_accounts(root, "", auto_import=False)
+    ] == [account_id]
+
+    assert wb.logout_account(root, "cn", account_id) is True
+    assert wb.is_account_logged_out(root, "cn", account_id) is True
+    oauth_account = wb._Account(
+        region="cn",
+        account_id=account_id,
+        uid="uid-oauth-logout",
+        nickname="扫码恢复用户",
+        auth={
+            "accessToken": "oauth-access",
+            "refreshToken": "oauth-refresh",
+        },
+        source="oauth",
+        vault_path="",
+    )
+    wb._oauth_save_account(root, oauth_account)
+    assert wb.is_account_logged_out(root, "cn", account_id) is False
+    infos = wb.list_accounts(root, "", auto_import=False)
+    assert [(info.account_id, info.source) for info in infos] == [
+        (account_id, "oauth")
+    ]
+
+
+# ---------------------------------------------------------------------------
 # 模型目录解析 / 缓存
 # ---------------------------------------------------------------------------
 

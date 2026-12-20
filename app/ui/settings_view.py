@@ -304,7 +304,17 @@ class SettingsView(QWidget):
         self.wbAccountCombo = QComboBox(self)
         self.wbAccountCombo.setObjectName("wbAccountCombo")
         self.wbAccountCombo.setMinimumWidth(220)
+        self.wbAccountCombo.currentIndexChanged.connect(
+            self._update_wb_logout_button_state
+        )
         account_layout.addWidget(self.wbAccountCombo, 1)
+        self.wbLogoutAccountButton = QPushButton("退出账号", account_row)
+        self.wbLogoutAccountButton.setObjectName("wbLogoutAccountButton")
+        self.wbLogoutAccountButton.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.wbLogoutAccountButton.setAutoDefault(False)
+        self.wbLogoutAccountButton.setEnabled(False)
+        self.wbLogoutAccountButton.clicked.connect(self._on_wb_logout_account)
+        account_layout.addWidget(self.wbLogoutAccountButton, 0)
         self.wbRefreshAccountsButton = QPushButton("刷新", account_row)
         self.wbRefreshAccountsButton.setObjectName("wbRefreshAccountsButton")
         self.wbRefreshAccountsButton.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -919,6 +929,86 @@ class SettingsView(QWidget):
                 self.wbAccountCombo.setCurrentIndex(0)
         finally:
             self._wb_reloading_accounts = False
+            self._update_wb_logout_button_state()
+
+    def _update_wb_logout_button_state(self, _index: int = 0) -> None:
+        button = getattr(self, "wbLogoutAccountButton", None)
+        if button is None:
+            return
+        try:
+            has_account = bool(str(self.wbAccountCombo.currentData() or "").strip())
+        except Exception:
+            has_account = False
+        button.setEnabled(has_account)
+
+    def _on_wb_logout_account(self) -> None:
+        if self._wb_reloading_accounts:
+            return
+        account_id = self._current_wb_account_id()
+        if not account_id:
+            self._set_wb_import_status("请先在下拉里选择一个账号")
+            return
+        region = self._current_wb_region()
+        confirm_text = (
+            f"确定要退出账号 {account_id} 吗？\n\n"
+            "退出后该账号将从本机账号库移除，不再自动从 vault 导入；"
+            "以后仍可通过「从 vault 导入账号」、导入账号 JSON 或扫码登录重新恢复。"
+        )
+        try:
+            answer = QMessageBox.question(
+                self,
+                "退出账号",
+                confirm_text,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("显示退出 WorkBuddy 账号确认框失败：%s", type(exc).__name__)
+            self._set_wb_import_status(
+                f"退出账号失败：{self._wb_error_text(exc)}"
+            )
+            return
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        cfg = getattr(self.manager, "config", None)
+        wb_cfg = getattr(cfg, "workbuddy", None)
+        before_account_id = str(getattr(wb_cfg, "account_id", "") or "")
+        try:
+            from app.core.workbuddy import logout_account
+
+            logout_account(
+                self.paths.root,
+                region,
+                account_id,
+                config_manager=self.manager,
+            )
+        except AppError as exc:
+            try:
+                self._reload_wb_accounts(desired_account_id="")
+            except Exception:
+                pass
+            self._set_wb_import_status(
+                f"退出账号失败：{self._wb_error_text(exc)}"
+            )
+            return
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("退出 WorkBuddy 账号失败：%s", type(exc).__name__)
+            try:
+                self._reload_wb_accounts(desired_account_id="")
+            except Exception:
+                pass
+            self._set_wb_import_status(
+                f"退出账号失败：{self._wb_error_text(exc)}"
+            )
+            return
+        self._reload_wb_accounts(desired_account_id="")
+        self._set_wb_import_status(f"已退出账号 {account_id}")
+        after_account_id = str(getattr(wb_cfg, "account_id", "") or "")
+        if cfg is not None and before_account_id != after_account_id:
+            try:
+                self.configSaved.emit(copy.deepcopy(cfg))
+            except Exception:
+                pass
 
     def _on_wb_region_changed(self, _index: int) -> None:
         if self._loading or self._wb_reloading_accounts:

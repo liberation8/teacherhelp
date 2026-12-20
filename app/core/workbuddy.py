@@ -724,11 +724,14 @@ class WorkBuddyAccountStore:
                 ) from None
 
     def list_accounts(self, vault_dir: str | Path = "", *, auto_import: bool = True) -> list[WorkBuddyAccountInfo]:
-        if auto_import and str(vault_dir or "").strip():
-            import_vault_accounts(self.root, vault_dir)
-        return [_account_info(account) for account in self.load()]
+        return list_accounts(self.root, vault_dir, auto_import=auto_import)
 
     def delete_account(self, region: str, account_id: str) -> bool:
+        """只删除本地 DPAPI 账号副本（不会写入退出记录，自动导入仍可能恢复）。
+
+        「退出账号」请使用 :func:`logout_account`：它会在删除本地副本的同时
+        持久化退出记录，阻止自动导入复活账号。
+        """
         region_value = _normalize_region(region, default="")
         account_value = _id_text(account_id)
         with self._lock:
@@ -738,6 +741,170 @@ class WorkBuddyAccountStore:
                 return False
             self.save(kept)
             return True
+
+
+class WorkBuddyLogoutStore:
+    """持久化「已退出 WorkBuddy 账号」列表，阻止自动导入把账号复活。
+
+    记录保存在数据目录下的 ``workbuddy_logout.json``，只包含区域、账号 ID
+    与退出时间，不保存任何令牌或其他敏感信息。记录文件缺失或损坏时优雅
+    降级为空列表并记录 warning，不影响应用启动和其他账号读取。
+    """
+
+    VERSION = 1
+
+    def __init__(self, storage_root: str | Path) -> None:
+        self.root = Path(storage_root)
+        self.path = self.root / "workbuddy_logout.json"
+        self._lock = _lock_for_key(_path_text(self.path))
+
+    def load(self) -> list[dict[str, str]]:
+        with self._lock:
+            return self._load_unlocked()
+
+    def _load_unlocked(self) -> list[dict[str, str]]:
+        if not self.path.is_file():
+            return []
+        try:
+            text = self.path.read_text(encoding="utf-8")
+        except OSError as exc:
+            logger.warning(
+                "无法读取 WorkBuddy 退出账号记录，已按空列表处理（%s）。",
+                exc.__class__.__name__,
+            )
+            return []
+        try:
+            doc = json.loads(text)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "WorkBuddy 退出账号记录文件已损坏，已按空列表处理（%s）。",
+                exc.__class__.__name__,
+            )
+            return []
+        entries = doc.get("accounts") if isinstance(doc, Mapping) else None
+        if not isinstance(entries, list):
+            logger.warning("WorkBuddy 退出账号记录文件格式无效，已按空列表处理。")
+            return []
+        result: list[dict[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                logger.warning("WorkBuddy 退出账号记录包含无效条目，已跳过。")
+                continue
+            region = _normalize_region(entry.get("region"), default="")
+            account_id = _id_text(entry.get("account_id"))
+            if not region or not account_id:
+                logger.warning("WorkBuddy 退出账号记录条目缺少必要字段，已跳过。")
+                continue
+            key = (region, account_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(
+                {
+                    "region": region,
+                    "account_id": account_id,
+                    "logged_out_at": _text(entry.get("logged_out_at")),
+                }
+            )
+        return result
+
+    def _save_unlocked(self, entries: list[dict[str, str]]) -> None:
+        payload = {
+            "version": self.VERSION,
+            "accounts": [
+                {
+                    "region": item["region"],
+                    "account_id": item["account_id"],
+                    "logged_out_at": item.get("logged_out_at", ""),
+                }
+                for item in entries
+            ],
+        }
+        try:
+            _atomic_write_json(self.path, payload)
+        except Exception as exc:  # noqa: BLE001
+            raise ConfigError(
+                f"无法写入 WorkBuddy 退出账号记录（{exc.__class__.__name__}）。",
+                code="workbuddy_logout_io",
+            ) from None
+
+    @staticmethod
+    def _key(region: Any, account_id: Any) -> tuple[str, str]:
+        return (
+            _normalize_region(region, default=""),
+            _id_text(account_id),
+        )
+
+    def contains(self, region: str, account_id: str) -> bool:
+        key = self._key(region, account_id)
+        if not key[0] or not key[1]:
+            return False
+        with self._lock:
+            return any(
+                (item["region"], item["account_id"]) == key
+                for item in self._load_unlocked()
+            )
+
+    def keys(self) -> set[tuple[str, str]]:
+        with self._lock:
+            return {
+                (item["region"], item["account_id"])
+                for item in self._load_unlocked()
+            }
+
+    def mark_logged_out(self, region: str, account_id: str) -> bool:
+        """记录账号已退出；新增返回 True，已存在或参数无效返回 False。"""
+        key = self._key(region, account_id)
+        if not key[0] or not key[1]:
+            return False
+        logged_out_at = (
+            datetime.datetime.now(datetime.timezone.utc)
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        with self._lock:
+            entries = self._load_unlocked()
+            if any((item["region"], item["account_id"]) == key for item in entries):
+                return False
+            entries.append(
+                {
+                    "region": key[0],
+                    "account_id": key[1],
+                    "logged_out_at": logged_out_at,
+                }
+            )
+            self._save_unlocked(entries)
+            return True
+
+    def remove(self, region: str, account_id: str) -> bool:
+        """移除某账号的退出记录；确实删除返回 True。"""
+        return self.discard({self._key(region, account_id)}) > 0
+
+    def discard(self, keys: Any) -> int:
+        """移除一组 (region, account_id) 的退出记录，返回移除条数。"""
+        normalized = {
+            (_normalize_region(region, default=""), _id_text(account_id))
+            for region, account_id in keys
+        }
+        normalized = {key for key in normalized if key[0] and key[1]}
+        if not normalized:
+            return 0
+        with self._lock:
+            entries = self._load_unlocked()
+            if not entries:
+                return 0
+            kept = [
+                item
+                for item in entries
+                if (item["region"], item["account_id"]) not in normalized
+            ]
+            removed = len(entries) - len(kept)
+            if removed <= 0:
+                return 0
+            self._save_unlocked(kept)
+            return removed
 
 
 def _merge_accounts(existing: list[_Account], incoming: list[_Account]) -> tuple[list[_Account], int]:
@@ -796,16 +963,55 @@ def _scan_vault_accounts(vault_dir: str | Path) -> list[_Account]:
     return accounts
 
 
-def import_vault_accounts(storage_root: str | Path, vault_dir: str | Path) -> int:
+def import_vault_accounts(
+    storage_root: str | Path,
+    vault_dir: str | Path,
+    *,
+    explicit: bool = True,
+) -> int:
+    """从 vault 导入 WorkBuddy 账号。
+
+    ``explicit=True`` 表示用户显式导入（设置页按钮等）：会重新导入所有账号，
+    并解除这些账号的「已退出」记录。``explicit=False`` 用于自动导入路径：
+    跳过已退出账号，且不会解除退出记录。
+    """
     incoming = _scan_vault_accounts(vault_dir)
     if not incoming:
         return 0
     store = WorkBuddyAccountStore(storage_root)
+    logout_store = WorkBuddyLogoutStore(storage_root)
     with store._lock:
+        filtered = incoming
+        if not explicit:
+            logged_out = logout_store.keys()
+            if logged_out:
+                filtered = [
+                    account
+                    for account in incoming
+                    if (account.region, account.account_id) not in logged_out
+                ]
+        if not filtered:
+            return 0
         records = store.load()
-        merged_records, count = _merge_accounts(records, incoming)
+        merged_records, count = _merge_accounts(records, filtered)
         store.save(merged_records)
+        if explicit:
+            logout_store.discard(
+                {(account.region, account.account_id) for account in filtered}
+            )
     return count
+
+
+def _filter_logged_out(
+    records: list[_Account], logged_out: set[tuple[str, str]]
+) -> list[_Account]:
+    if not logged_out:
+        return records
+    return [
+        account
+        for account in records
+        if (account.region, account.account_id) not in logged_out
+    ]
 
 
 def list_accounts(
@@ -815,8 +1021,13 @@ def list_accounts(
     auto_import: bool = True,
 ) -> list[WorkBuddyAccountInfo]:
     if auto_import and str(vault_dir or "").strip():
-        import_vault_accounts(storage_root, vault_dir)
-    return [_account_info(account) for account in WorkBuddyAccountStore(storage_root).load()]
+        import_vault_accounts(storage_root, vault_dir, explicit=False)
+    records = WorkBuddyAccountStore(storage_root).load()
+    logged_out = WorkBuddyLogoutStore(storage_root).keys()
+    return [
+        _account_info(account)
+        for account in _filter_logged_out(records, logged_out)
+    ]
 
 
 def import_account_file(storage_root: str | Path, file_path: str | Path) -> list[WorkBuddyAccountInfo]:
@@ -861,19 +1072,179 @@ def import_account_file(storage_root: str | Path, file_path: str | Path) -> list
     if not imported:
         return []
     store = WorkBuddyAccountStore(storage_root)
+    logout_store = WorkBuddyLogoutStore(storage_root)
     with store._lock:
         records = store.load()
         merged_records, _ = _merge_accounts(records, imported)
         store.save(merged_records)
+        logout_store.discard(
+            {(account.region, account.account_id) for account in imported}
+        )
     return [_account_info(account) for account in imported]
 
 
 def delete_account(storage_root: str | Path, region: str, account_id: str) -> bool:
+    """只删除本地 DPAPI 账号副本，不记录退出状态。
+
+    该函数保留原有语义以兼容既有调用与测试；需要持久化「退出账号」并阻止
+    vault 自动导入复活时请使用 :func:`logout_account`。
+    """
     return WorkBuddyAccountStore(storage_root).delete_account(region, account_id)
+
+
+def is_account_logged_out(
+    storage_root: str | Path, region: str, account_id: str
+) -> bool:
+    """查询某账号是否已被用户退出（记录在 workbuddy_logout.json）。"""
+    return WorkBuddyLogoutStore(storage_root).contains(region, account_id)
+
+
+def _config_account_id(wb_config: Any) -> str:
+    if isinstance(wb_config, Mapping):
+        return _id_text(wb_config.get("account_id"))
+    return _id_text(getattr(wb_config, "account_id", ""))
+
+
+def _set_config_account_id(wb_config: Any, value: str) -> None:
+    if isinstance(wb_config, dict):
+        wb_config["account_id"] = value
+    else:
+        setattr(wb_config, "account_id", value)
+
+
+def _clear_config_account_id_for_logout(
+    storage_root: str | Path,
+    account_id: str,
+    *,
+    wb_config: Any | None = None,
+    config_manager: Any | None = None,
+) -> bool:
+    """若配置的 workbuddy.account_id 指向被退出账号，则清空回退到自动选择。"""
+    if config_manager is not None:
+        cfg = getattr(config_manager, "config", None)
+        wb = getattr(cfg, "workbuddy", None)
+        if wb is None:
+            return False
+        if _config_account_id(wb) != account_id:
+            return False
+        _set_config_account_id(wb, "")
+        if wb_config is not None and wb_config is not wb:
+            if _config_account_id(wb_config) == account_id:
+                _set_config_account_id(wb_config, "")
+        try:
+            config_manager.save()
+        except Exception as exc:  # noqa: BLE001
+            message = getattr(exc, "message", None)
+            if isinstance(message, str) and message.strip():
+                raise
+            raise ConfigError(
+                f"已退出账号，但保存配置失败（{exc.__class__.__name__}）。",
+                code="workbuddy_logout_config_io",
+            ) from None
+        return True
+    if wb_config is not None:
+        if _config_account_id(wb_config) != account_id:
+            return False
+        _set_config_account_id(wb_config, "")
+        return True
+    config_path = Path(storage_root) / "config.json"
+    if not config_path.is_file():
+        return False
+    lock = _lock_for_key(_path_text(config_path))
+    with lock:
+        try:
+            text = config_path.read_text(encoding="utf-8-sig")
+            doc = json.loads(text)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "读取 WorkBuddy 主页账号配置失败，未清理 account_id（%s）。",
+                exc.__class__.__name__,
+            )
+            return False
+        if not isinstance(doc, Mapping):
+            return False
+        wb_doc = doc.get("workbuddy")
+        if not isinstance(wb_doc, Mapping):
+            return False
+        if _id_text(wb_doc.get("account_id")) != account_id:
+            return False
+        updated = dict(doc)
+        updated_wb = dict(wb_doc)
+        updated_wb["account_id"] = ""
+        updated["workbuddy"] = updated_wb
+        try:
+            _atomic_write_json(config_path, updated)
+        except Exception as exc:  # noqa: BLE001
+            raise ConfigError(
+                f"已退出账号，但保存配置失败（{exc.__class__.__name__}）。",
+                code="workbuddy_logout_config_io",
+            ) from None
+    return True
+
+
+def logout_account(
+    storage_root: str | Path,
+    region: str,
+    account_id: str,
+    *,
+    wb_config: Any | None = None,
+    config_manager: Any | None = None,
+) -> bool:
+    """退出 WorkBuddy 账号并持久化退出状态。
+
+    依次完成：写入 ``workbuddy_logout.json`` 退出记录、删除本地 DPAPI 账号
+    副本、在配置的 ``workbuddy.account_id`` 指向该账号时清空为自动选择。
+    退出记录写入失败会抛出 :class:`ConfigError`，不会静默删除本地副本。
+    显式重新导入（vault 按钮 / 账号 JSON / 扫码登录）会解除该账号的退出记录，
+    而自动导入路径始终跳过已退出账号。
+
+    ``config_manager`` 若提供，会直接清理其内存配置并调用 ``save()``；
+    否则若提供 ``wb_config``，仅清理该对象上的 ``account_id``；
+    两者都未提供时会尝试更新数据目录下的 ``config.json``。
+    """
+    region_value = _normalize_region(region, default="")
+    account_value = _id_text(account_id)
+    if not region_value or not account_value:
+        return False
+    store = WorkBuddyAccountStore(storage_root)
+    logout_store = WorkBuddyLogoutStore(storage_root)
+    with store._lock:
+        newly_marked = logout_store.mark_logged_out(region_value, account_value)
+        try:
+            records = store.load()
+            kept = [
+                item
+                for item in records
+                if not (
+                    item.region == region_value
+                    and item.account_id == account_value
+                )
+            ]
+            if len(kept) != len(records):
+                store.save(kept)
+        except Exception:
+            if newly_marked:
+                try:
+                    logout_store.remove(region_value, account_value)
+                except Exception as rollback_exc:  # noqa: BLE001
+                    logger.warning(
+                        "回滚 WorkBuddy 退出账号记录失败（%s）。",
+                        rollback_exc.__class__.__name__,
+                    )
+            raise
+    _clear_config_account_id_for_logout(
+        storage_root,
+        account_value,
+        wb_config=wb_config,
+        config_manager=config_manager,
+    )
+    return True
 
 
 def export_accounts_payload(storage_root: str | Path) -> dict:
     records = WorkBuddyAccountStore(storage_root).load()
+    logged_out = WorkBuddyLogoutStore(storage_root).keys()
+    records = _filter_logged_out(records, logged_out)
     accounts = []
     for account in records:
         accounts.append(
@@ -892,7 +1263,13 @@ def export_accounts_payload(storage_root: str | Path) -> dict:
 
 def import_accounts_payload(storage_root: str | Path, payload: dict) -> int:
     accounts = _parse_accounts_bundle(payload)
-    WorkBuddyAccountStore(storage_root).save(accounts)
+    store = WorkBuddyAccountStore(storage_root)
+    logout_store = WorkBuddyLogoutStore(storage_root)
+    with store._lock:
+        store.save(accounts)
+        logout_store.discard(
+            {(account.region, account.account_id) for account in accounts}
+        )
     return len(accounts)
 
 
@@ -914,10 +1291,15 @@ def _records_for_request(
     region: str,
     account_id: str,
 ) -> list[_Account]:
-    """读取请求所需账号；本地副本未命中时，从配置 vault 自动导入一次。"""
+    """读取请求所需账号；本地副本未命中时，从配置 vault 自动导入一次。
+
+    自动导入会跳过已退出账号，返回结果也会过滤掉仍留在本地存储中的已退出
+    账号，确保退出后请求路径不会把账号复活。
+    """
     store = WorkBuddyAccountStore(storage_root)
+    logout_store = WorkBuddyLogoutStore(storage_root)
     with store._lock:
-        records = store.load()
+        records = _filter_logged_out(store.load(), logout_store.keys())
         if _select_account(records, region, account_id) is not None:
             return records
         vault_dir = _text(_cfg_get(wb_config, "vault_dir", DEFAULT_VAULT_DIR)) or DEFAULT_VAULT_DIR
@@ -928,7 +1310,7 @@ def _records_for_request(
                 "WorkBuddy 自动导入 vault 账号失败（%s），将继续使用本地账号副本。",
                 exc.__class__.__name__,
             )
-        return store.load()
+        return _filter_logged_out(store.load(), logout_store.keys())
 
 
 def _no_account_error() -> LLMError:
@@ -2004,6 +2386,7 @@ def _oauth_collect_account(token_data: Mapping, access_token: str, timeout: floa
 
 def _oauth_save_account(storage_root: str | Path, account: _Account) -> None:
     store = WorkBuddyAccountStore(storage_root)
+    logout_store = WorkBuddyLogoutStore(storage_root)
     with store._lock:
         records = store.load()
         replaced = False
@@ -2015,6 +2398,7 @@ def _oauth_save_account(storage_root: str | Path, account: _Account) -> None:
         if not replaced:
             records.append(account)
         store.save(records)
+        logout_store.discard({(account.region, account.account_id)})
 
 
 def oauth_poll(storage_root: str | Path, login_id: str, *, timeout: float = 15.0) -> WorkBuddyOAuthPoll:
@@ -3927,17 +4311,19 @@ def web_search(
 def has_available_accounts(storage_root: str | Path, vault_dir: str | Path = "") -> bool:
     """只读判断是否存在可用的 WorkBuddy 账号，不写文件、不联网、不刷新令牌。"""
     records: list[_Account] = []
+    logged_out = WorkBuddyLogoutStore(storage_root).keys()
     try:
         records = WorkBuddyAccountStore(storage_root).load()
     except Exception as exc:  # noqa: BLE001
         logger.warning("读取 WorkBuddy 本地账号失败（%s）。", exc.__class__.__name__)
-    if records:
+    if _filter_logged_out(records, logged_out):
         return True
     vault_text = str(vault_dir or "").strip()
     if not vault_text:
         return False
     try:
-        return bool(_scan_vault_accounts(vault_text))
+        scanned = _filter_logged_out(_scan_vault_accounts(vault_text), logged_out)
+        return bool(scanned)
     except Exception as exc:  # noqa: BLE001
         logger.warning("只读扫描 WorkBuddy vault 失败（%s）。", exc.__class__.__name__)
         return False
@@ -3975,12 +4361,15 @@ __all__ = [
     "WorkBuddyChatResult",
     "WorkBuddyAccountInfo",
     "WorkBuddyAccountStore",
+    "WorkBuddyLogoutStore",
     "list_accounts",
     "has_available_accounts",
     "web_search",
     "import_vault_accounts",
     "import_account_file",
     "delete_account",
+    "logout_account",
+    "is_account_logged_out",
     "export_accounts_payload",
     "import_accounts_payload",
     "validate_accounts_payload",
