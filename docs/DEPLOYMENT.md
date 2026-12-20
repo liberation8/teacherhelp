@@ -16,6 +16,16 @@
 
 ## 2. 推荐部署方式
 
+### 2.0 源码一键部署（拿到仓库后最快）
+
+```powershell
+# 双击 scripts\一键部署.bat，或：
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\deploy.ps1
+# 可选参数：-StorageDir D:\TeacherAgent  -SkipModel  -NoLaunch  -Force  -Mirror tsinghua
+```
+
+脚本自动完成：找/装 Python 3.11 → 建 `.venv` → `pip install -r requirements.txt`（官方源失败自动换清华/阿里镜像）→ 下载校验离线语音模型 → 建数据目录 → 启动应用；可重复运行。**AI 一键部署**：把 `AI_DEPLOY_PROMPT.md` 交给任意 AI 编程助手，说明见 `docs/AI_DEPLOY.md`。
+
 ### 2.1 绿色目录版（推荐）
 
 ```text
