@@ -1,0 +1,43 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# ---- 虚拟环境 ----
+.venv/
+venv/
+
+# ---- 构建与打包产物 ----
+build/
+dist/
+*.spec.bak
+# packaging\teacher_helper.spec 与 packaging\installer.iss 是受版本管理的源码，不忽略
+
+# ---- 本机运行数据 / 离线模型（体积大，不入库）----
+.test-assets/
+TeacherAgent/
+models/
+*.zip
+*.part
+downloads/
+storage_path.txt
+
+# ---- 日志与导出配置（可能含敏感信息）----
+*.log
+*.log.*
+*.thconfig
+*.thconfig.json
+export*.json
+
+# ---- 本机 IDE / 系统 ----
+.idea/
+.vscode/
+*.swp
+Thumbs.db
+desktop.ini

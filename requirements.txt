@@ -1,0 +1,44 @@
+# 老师授课 AI 助手（TeacherHelper）运行依赖
+# 版本锁定自 .venv\Scripts\python.exe -m pip freeze（Python 3.11.15 / Windows x64）
+# 全部为精确 == 锁定，保证“本机调通 = 打包一致”；升级时请同步重跑打包与验收。
+# 安装：.venv\Scripts\python.exe -m pip install -r requirements.txt
+# 本文件不含 pytest / PyInstaller / Pillow 等仅用于开发、测试、打包的工具（见 requirements-dev.txt）。
+
+# ---- 界面（Qt for Python / PySide6-Essentials，LGPLv3 动态链接）----
+PySide6_Essentials==6.12.1
+shiboken6==6.12.1
+
+# ---- 离线 / 在线语音识别 ----
+vosk==0.3.45
+sounddevice==0.5.6
+# vosk -> requests -> (charset-normalizer, idna, urllib3, certifi)
+# vosk -> srt, tqdm, websockets
+# vosk / sounddevice -> cffi -> pycparser
+requests==2.34.2
+urllib3==2.8.1
+charset-normalizer==3.5.3
+idna==3.22
+certifi==2026.11.20
+srt==3.5.3
+tqdm==4.70.2
+colorama==0.4.6
+websockets==17.4
+cffi==2.1.1
+pycparser==3.12
+
+# ---- 凭据加密（Windows DPAPI + 导出文件 AES-256-GCM / PBKDF2）----
+cryptography==51.0.1
+
+# ---- 大模型 / 联网搜索 HTTP 客户端（httpx 及其传递依赖）----
+httpx==0.29.0
+anyio==4.16.0
+typing_extensions==4.16.0
+httpcore==1.0.9
+h11==0.16.0
+
+# ---- Markdown 渲染与代码高亮 ----
+Markdown==3.11.4
+Pygments==2.21.0
+
+# ---- 扫码登录二维码生成（BSD-3-Clause，Copyright (c) 2016-2025 Lars Heuer）----
+segno==1.6.6
